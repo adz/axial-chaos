@@ -6,255 +6,614 @@ open System.Threading
 open System.Threading.Tasks
 open Axial
 
-type Event = { seq: int; ms: int64; node: int; kind: string }
-type Check = { name: string; passed: bool; detail: string }
-type Plan = { seed: int; acquire: int array; work: int array; cleanup: int array; fail: int; cancel: int }
-type Metrics = { writesAfterFailure: int; failureToReturnMs: int64; interruptedSiblings: int; orderedRelease: bool }
-type Run = { mode: string; plan: Plan; outcome: string; events: Event array; checks: Check array; metrics: Metrics }
+/// What happened to a node, and when. Node 0 is root, 1-3 branches, 4-9 leaves.
+type Event = {
+    seq: int
+    ms: int64
+    node: int
+    kind: string
+}
 
-let leaves = [4..9]
-let children b = [2*b+2; 2*b+3]
-let parentOf id = if id < 4 then 0 else (id - 2) / 2
-let kids n = if n = 0 then [1;2;3] elif n < 4 then children n else []
-let rec subtree n = n :: (kids n |> List.collect subtree)
-let delay n = TimeSpan.FromMilliseconds(float n)
+/// One invariant's verdict on one run.
+type Check = {
+    name: string
+    passed: bool
+    detail: string
+}
+
+/// Seeded workload: delays per node in ms; which leaf fails or when to cancel (-1 = none).
+type Plan = {
+    seed: int
+    acquire: int array
+    work: int array
+    cleanup: int array
+    fail: int
+    cancel: int
+}
+
+/// Measured, not checked.
+type Metrics = {
+    writesAfterFailure: int
+    failureToReturnMs: int64
+    interruptedSiblings: int
+    orderedRelease: bool
+}
+
+/// One implementation on one plan. A row of stress.json.
+type Run = {
+    mode: string
+    plan: Plan
+    outcome: string
+    events: Event array
+    checks: Check array
+    metrics: Metrics
+}
+
+/// Node layout: root 0, branches 1-3, leaves 4-9.
+module Tree =
+    let leaves = [ 4..9 ]
+
+    let children branch = [ 2 * branch + 2; 2 * branch + 3 ]
+
+    let parentOf id = if id < 4 then 0 else (id - 2) / 2
+
+    let kids node =
+        if node = 0 then [ 1; 2; 3 ]
+        elif node < 4 then children node
+        else []
+
+    let rec subtree node =
+        node :: (kids node |> List.collect subtree)
+
+
+let delay milliseconds =
+    TimeSpan.FromMilliseconds(float milliseconds)
 
 /// Longest possible leaf (acquire 7 + work 34 + cleanup 19 = 60 ms) is well inside this window,
 /// so any work that escapes the root is observed. The same window applies to every implementation.
 let observationMs = 150
 
-/// A sibling write later than this after the failure/cancel trigger means interruption did not propagate.
-/// Covers timer resolution and the race where a sibling's delay completes as the trigger fires.
-let propagationGraceMs = 5L
+/// Seeded workloads.
+module Plan =
+    let classify plan =
+        if plan.fail >= 0 then "failure"
+        elif plan.cancel >= 0 then "cancellation"
+        else "success"
 
-let planClass p = if p.fail >= 0 then "failure" elif p.cancel >= 0 then "cancellation" else "success"
+    let make seed =
+        let random = Random seed
 
-let plan seed =
-    let r = Random seed
-    { seed=seed
-      acquire=Array.init 10 (fun _ -> r.Next(1,8))
-      work=Array.init 10 (fun _ -> r.Next(12,35))
-      cleanup=Array.init 10 (fun _ -> r.Next(8,20))
-      fail=(if seed%3=1 then r.Next(4,10) else -1)
-      cancel=(if seed%3=2 then r.Next(10,25) else -1) }
+        {
+            seed = seed
+            acquire = Array.init 10 (fun _ -> random.Next(1, 8))
+            work = Array.init 10 (fun _ -> random.Next(12, 35))
+            cleanup = Array.init 10 (fun _ -> random.Next(8, 20))
+            fail = if seed % 3 = 1 then random.Next(4, 10) else -1
+            cancel = if seed % 3 = 2 then random.Next(10, 25) else -1
+        }
 
 // ---------------------------------------------------------------------------
 // Axial: nested sequencePar, one scoped resource per leaf.
 // ---------------------------------------------------------------------------
 
-let axial emit p : Flow<unit,int,unit> =
+let axial emit plan : Flow<unit, int, unit> =
+    /// emit as a Flow step: runs when the flow runs, not when built.
     let note id kind = Flow.sync (fun () -> emit id kind)
-    let track id (f: Flow<unit,int,unit>) =
-        Flow.delay(fun () ->
-            emit id "started"
-            f |> Flow.onExit (function
-                | Exit.Success () -> note id "completed"
-                | Exit.Failure c -> note id (if Cause.isInterrupted c && List.isEmpty (Cause.failures c) && List.isEmpty (Cause.defects c) then "interrupted" else "failed")))
+
+    let track id (work: Flow<unit, int, unit>) =
+        flow {
+            do! note id "started"
+            return! work
+        }
+        |> Flow.onExit (function
+            | Exit.Success() -> note id "completed"
+            | Exit.Failure cause ->
+                let interruptedOnly =
+                    Cause.isInterrupted cause
+                    && List.isEmpty (Cause.failures cause)
+                    && List.isEmpty (Cause.defects cause)
+
+                note id (if interruptedOnly then "interrupted" else "failed"))
+
+    let release id =
+        flow {
+            do! note id "cleanup-start"
+            do! Flow.sleep (delay plan.cleanup[id])
+            do! note id "released"
+        }
+
     let leaf id =
-        Flow.scoped (flow {
-            do! Flow.sleep (delay p.acquire[id])
-            do! Flow.scopeAcquireRelease (note id "acquired")
-                    (fun () ->
-                        note id "cleanup-start"
-                        |> Flow.bind (fun () -> Flow.sleep (delay p.cleanup[id]))
-                        |> Flow.bind (fun () -> note id "released"))
-            do! Flow.sleep (delay p.work[id])
-            if id = p.fail then
-                do! note id "injected-failure"
-                return! Flow.fail id
-            else do! note id "write"
-        }) |> track id
-    let branch id = children id |> List.map leaf |> Flow.sequencePar |> Flow.map ignore |> track id
-    [1..3] |> List.map branch |> Flow.sequencePar |> Flow.map ignore |> track 0
+        Flow.scoped (
+            flow {
+                do! Flow.sleep (delay plan.acquire[id])
+                do! Flow.scopeAcquireRelease (note id "acquired") (fun () -> release id)
+                do! Flow.sleep (delay plan.work[id])
+
+                if id = plan.fail then
+                    do! note id "injected-failure"
+                    return! Flow.fail id
+                else
+                    do! note id "write"
+            }
+        )
+        |> track id
+
+    let branch id =
+        Tree.children id
+        |> List.map leaf
+        |> Flow.sequencePar
+        |> Flow.map ignore
+        |> track id
+
+    [ 1..3 ] |> List.map branch |> Flow.sequencePar |> Flow.map ignore |> track 0
 
 // ---------------------------------------------------------------------------
 // Manual: the correct, idiomatic Task version, and the mutation-test subject.
 // Each mutant changes one ownership or coordination rule, never the checker.
 // ---------------------------------------------------------------------------
 
-let manualModes =
-    [ "Manual"; "Skip cleanup"; "Early return"; "Interrupt cleanup"; "Double release"
-      "Swallow failure"; "No sibling cancel"; "Unlinked token" ]
+type ManualMode =
+    /// The control. Should never fail a check.
+    | Correct
+    /// Never releases.
+    | SkipCleanup
+    /// Root returns on the first branch; the rest escape.
+    | EarlyReturn
+    /// Cancellation can abandon a release.
+    | InterruptCleanup
+    /// Releases twice.
+    | DoubleRelease
+    /// Root always reports success.
+    | SwallowFailure
+    /// Failure doesn't stop siblings.
+    | NoSiblingCancel
+    /// Caller's cancellation never arrives.
+    | UnlinkedToken
 
-let manual mode emit p (ct: CancellationToken) = task {
-    let cts =
-        if mode = "Unlinked token" then new CancellationTokenSource()
-        else CancellationTokenSource.CreateLinkedTokenSource(ct)
-    let token = cts.Token
-    let leaf id = task {
-        emit id "started"
-        let mutable acquired = false
-        let mutable outcome = "completed"
-        try
-            do! Task.Delay(p.acquire[id], token)
-            acquired <- true
-            emit id "acquired"
-            do! Task.Delay(p.work[id], token)
-            if id = p.fail then
-                emit id "injected-failure"
-                outcome <- "failed"
-                if mode <> "No sibling cancel" then cts.Cancel()
-            else emit id "write"
-        with :? OperationCanceledException -> outcome <- "interrupted"
-        if acquired && mode <> "Skip cleanup" then
-            emit id "cleanup-start"
-            try
-                do! Task.Delay(p.cleanup[id], (if mode = "Interrupt cleanup" then token else CancellationToken.None))
-                emit id "released"
-                if mode = "Double release" then emit id "released"
-            with :? OperationCanceledException -> emit id "cleanup-interrupted"
-        emit id outcome
-        return outcome
+    /// As shown in stress.json and the viewer.
+    member mode.Name =
+        match mode with
+        | Correct -> "Correct"
+        | SkipCleanup -> "Skip cleanup"
+        | EarlyReturn -> "Early return"
+        | InterruptCleanup -> "Interrupt cleanup"
+        | DoubleRelease -> "Double release"
+        | SwallowFailure -> "Swallow failure"
+        | NoSiblingCancel -> "No sibling cancel"
+        | UnlinkedToken -> "Unlinked token"
+
+let manualModes = [
+    Correct
+    SkipCleanup
+    EarlyReturn
+    InterruptCleanup
+    DoubleRelease
+    SwallowFailure
+    NoSiblingCancel
+    UnlinkedToken
+]
+
+/// The hand-written Task implementation. mode injects one fault; Correct injects none.
+let manual (mode: ManualMode) emit plan (cancellationToken: CancellationToken) =
+    task {
+        let cts =
+            if mode.IsUnlinkedToken then
+                new CancellationTokenSource()
+            else
+                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+
+        let token = cts.Token
+
+        let leaf id =
+            task {
+                emit id "started"
+                let mutable acquired = false
+                let mutable outcome = "completed"
+
+                try
+                    do! Task.Delay(plan.acquire[id], token)
+                    acquired <- true
+                    emit id "acquired"
+                    do! Task.Delay(plan.work[id], token)
+
+                    if id = plan.fail then
+                        emit id "injected-failure"
+                        outcome <- "failed"
+
+                        if not mode.IsNoSiblingCancel then
+                            cts.Cancel()
+                    else
+                        emit id "write"
+                with :? OperationCanceledException ->
+                    outcome <- "interrupted"
+
+                if acquired && not mode.IsSkipCleanup then
+                    emit id "cleanup-start"
+
+                    let cleanupToken =
+                        if mode.IsInterruptCleanup then
+                            token
+                        else
+                            CancellationToken.None
+
+                    try
+                        do! Task.Delay(plan.cleanup[id], cleanupToken)
+
+                        emit id "released"
+
+                        if mode.IsDoubleRelease then
+                            emit id "released"
+                    with :? OperationCanceledException ->
+                        emit id "cleanup-interrupted"
+
+                emit id outcome
+                return outcome
+            }
+
+        let combine (outcomes: string array) =
+            if Array.contains "failed" outcomes then
+                "failed"
+            elif Array.contains "interrupted" outcomes then
+                "interrupted"
+            else
+                "completed"
+
+        let branch id =
+            task {
+                emit id "started"
+                let! outcomes = Tree.children id |> List.map leaf |> Task.WhenAll
+                let outcome = combine outcomes
+                emit id outcome
+                return outcome
+            }
+
+        emit 0 "started"
+        let jobs = [ 1..3 ] |> List.map branch |> List.toArray
+        let joined = Task.WhenAll jobs
+
+        if mode.IsEarlyReturn then
+            // Returns once any branch finishes; the rest escape the caller.
+            let! _ = Task.WhenAny(jobs)
+            emit 0 "completed"
+            joined.ContinueWith(fun (_: Task) -> cts.Dispose()) |> ignore
+            return "success"
+        else
+            let! outcomes = joined
+            cts.Dispose()
+
+            let outcome =
+                if mode.IsSwallowFailure then
+                    "completed"
+                else
+                    combine outcomes
+
+            emit 0 outcome
+            return if outcome = "completed" then "success" else outcome
     }
-    let combine (outcomes: string array) =
-        if Array.contains "failed" outcomes then "failed"
-        elif Array.contains "interrupted" outcomes then "interrupted"
-        else "completed"
-    let branch id = task {
-        emit id "started"
-        let! outcomes = children id |> List.map leaf |> Task.WhenAll
-        let outcome = combine outcomes
-        emit id outcome
-        return outcome
-    }
-    emit 0 "started"
-    let jobs = [1..3] |> List.map branch |> List.toArray
-    let joined = Task.WhenAll jobs
-    if mode = "Early return" then
-        // Returns once any branch finishes; the rest escape the caller.
-        let! _ = Task.WhenAny(jobs)
-        emit 0 "completed"
-        joined.ContinueWith(fun (_: Task) -> cts.Dispose()) |> ignore
-        return "success"
-    else
-        let! outcomes = joined
-        cts.Dispose()
-        let outcome = if mode = "Swallow failure" then "completed" else combine outcomes
-        emit 0 outcome
-        return (if outcome = "completed" then "success" else outcome)
-}
 
 // ---------------------------------------------------------------------------
 // Invariants
 // ---------------------------------------------------------------------------
 
-let check p outcome (events: Event array) =
-    let terminal e = List.contains e.kind ["completed";"failed";"interrupted"]
-    let before = events |> Array.takeWhile (fun e -> e.kind <> "returned")
-    // The cancellation timer may fire after a fast plan has returned; that is not work.
-    let after = events |> Array.skip before.Length |> Array.skip 1 |> Array.filter (fun e -> e.kind <> "cancel-requested")
-    let count kind id = before |> Array.filter (fun e -> e.node = id && e.kind = kind) |> Array.length
-    let ends id = before |> Array.filter (fun e -> e.node = id && terminal e)
-    let mk name passed detail = { name=name; passed=passed; detail=detail }
-    let badResource = leaves |> List.filter (fun id -> count "acquired" id <> count "released" id)
-    let badRelease = leaves |> List.filter (fun id -> count "released" id > 1 || count "released" id > count "acquired" id)
-    let badLifetime =
-        [0..9] |> List.filter (fun id ->
-            let starts = count "started" id
-            let es = ends id
-            starts <> es.Length
-            || (id > 0 && starts > 0
-                && (let pe = ends (parentOf id) in pe.Length <> 1 || es.Length <> 1 || es[0].seq > pe[0].seq)))
-    let badCleanup =
-        leaves |> List.filter (fun id ->
-            count "cleanup-start" id <> count "acquired" id
-            || count "cleanup-interrupted" id > 0
-            || count "released" id < count "cleanup-start" id)
-    let injected = events |> Array.exists (fun e -> e.kind = "injected-failure")
-    // Failure: ordered propagation. At each level on the path from the failing leaf to the root, siblings of the
-    // failing node may not do work after that node has settled (plus grace). Eager cancellation satisfies this
-    // trivially; Axial satisfies it by interrupting each level once the failing child's finalizers have run.
-    let failureLate =
-        if p.fail < 0 || not injected then [||]
-        else
-            [ p.fail; parentOf p.fail ]
-            |> List.toArray
-            |> Array.collect (fun x ->
-                match events |> Array.tryFind (fun e -> e.node = x && terminal e) with
-                | None -> [||]
-                | Some settled ->
-                    let siblings = kids (parentOf x) |> List.filter ((<>) x) |> List.collect subtree
-                    events |> Array.filter (fun e ->
-                        e.kind = "write" && List.contains e.node siblings && e.ms > settled.ms + propagationGraceMs))
-    // Cancellation: every leaf is told directly, so no write may follow the request (plus grace).
-    let cancelLate =
-        match events |> Array.tryFind (fun e -> e.kind = "cancel-requested") with
-        | Some t when before |> Array.exists (fun e -> e.seq = t.seq) ->
-            events |> Array.filter (fun e -> e.kind = "write" && e.ms > t.ms + propagationGraceMs)
-        | _ -> [||]
-    let describeLate (ws: Event array) =
-        ws |> Array.map (fun w -> sprintf "node %d at %d ms" w.node w.ms) |> String.concat ", "
-    let cancelObserved = before |> Array.exists (fun e -> e.kind = "cancel-requested")
-    let interruptedLeaf = before |> Array.exists (fun e -> e.kind = "interrupted" && e.node >= 4)
-    let expected =
-        if injected then outcome = "failed"
-        elif cancelObserved && interruptedLeaf then outcome = "interrupted"
-        elif p.cancel < 0 && p.fail < 0 then outcome = "success"
-        else outcome = "interrupted" || outcome = "success"
-    [| mk "Resource conservation" (List.isEmpty badResource) (sprintf "Unbalanced nodes: %A" badResource)
-       mk "Structured lifetime" (List.isEmpty badLifetime) (sprintf "Unsettled or out-of-order nodes: %A" badLifetime)
-       mk "Exactly-once cleanup" (List.isEmpty badRelease) (sprintf "Invalid releases: %A" badRelease)
-       mk "No work after return" (Array.isEmpty after) (sprintf "%d subsequent events" after.Length)
-       mk "Exit outcome" expected (sprintf "Injected failure: %b; outcome: %s" injected outcome)
-       mk "Cleanup completion" (List.isEmpty badCleanup) (sprintf "Incomplete cleanup: %A" badCleanup)
-       mk "Failure propagation" (Array.isEmpty failureLate)
-          (if p.fail < 0 then "No failure in this run"
-           elif Array.isEmpty failureLate then "No sibling worked after the failing node at its level settled"
-           else sprintf "Sibling work after the failing node settled: %s" (describeLate failureLate))
-       mk "Cancellation propagation" (Array.isEmpty cancelLate)
-          (if Array.isEmpty cancelLate then "No write after cancellation was requested"
-           else sprintf "Writes after cancellation: %s" (describeLate cancelLate)) |]
+/// The invariants every implementation must keep, and nothing else.
+module Invariants =
+    /// A sibling write later than this after the failure/cancel trigger means interruption did not propagate.
+    /// Covers timer resolution and the race where a sibling's delay completes as the trigger fires.
+    let propagationGraceMs = 5L
+
+    // Helpers
+
+    let private isTerminal event =
+        List.contains event.kind [ "completed"; "failed"; "interrupted" ]
+
+    /// Events up to the root returning.
+    let private beforeReturn events =
+        events |> Array.takeWhile (fun event -> event.kind <> "returned")
+
+    /// Events after the root returned. A late cancellation timer isn't work.
+    let private afterReturn events =
+        events
+        |> Array.skip ((beforeReturn events).Length + 1)
+        |> Array.filter (fun event -> event.kind <> "cancel-requested")
+
+    let private count (events: Event array) kind id =
+        events
+        |> Array.filter (fun event -> event.node = id && event.kind = kind)
+        |> Array.length
+
+    let private ends (events: Event array) id =
+        events |> Array.filter (fun event -> event.node = id && isTerminal event)
+
+    let private wasInjected events =
+        events |> Array.exists (fun event -> event.kind = "injected-failure")
+
+    let private describeLate (lateWrites: Event array) =
+        lateWrites
+        |> Array.map (fun write -> sprintf "node %d at %d ms" write.node write.ms)
+        |> String.concat ", "
+
+    let private makeCheck name passed detail = {
+        name = name
+        passed = passed
+        detail = detail
+    }
+
+    // Checks: plan -> outcome -> events -> Check
+
+    /// Every acquire is released.
+    let resourceConservation _ _ events =
+        let before = beforeReturn events
+
+        let bad =
+            Tree.leaves
+            |> List.filter (fun id -> count before "acquired" id <> count before "released" id)
+
+        makeCheck "Resource conservation" (List.isEmpty bad) (sprintf "Unbalanced nodes: %A" bad)
+
+    /// Every node settles once, before its parent.
+    let structuredLifetime _ _ events =
+        let before = beforeReturn events
+
+        let bad =
+            [ 0..9 ]
+            |> List.filter (fun id ->
+                let starts = count before "started" id
+                let nodeEnds = ends before id
+
+                starts <> nodeEnds.Length
+                || (id > 0
+                    && starts > 0
+                    && (let parentEnds = ends before (Tree.parentOf id) in
+
+                        parentEnds.Length <> 1
+                        || nodeEnds.Length <> 1
+                        || nodeEnds[0].seq > parentEnds[0].seq)))
+
+        makeCheck "Structured lifetime" (List.isEmpty bad) (sprintf "Unsettled or out-of-order nodes: %A" bad)
+
+    /// Nothing is released twice.
+    let exactlyOnceCleanup _ _ events =
+        let before = beforeReturn events
+
+        let bad =
+            Tree.leaves
+            |> List.filter (fun id ->
+                count before "released" id > 1
+                || count before "released" id > count before "acquired" id)
+
+        makeCheck "Exactly-once cleanup" (List.isEmpty bad) (sprintf "Invalid releases: %A" bad)
+
+    /// Nothing happens after the root returns.
+    let noWorkAfterReturn _ _ events =
+        let after = afterReturn events
+        makeCheck "No work after return" (Array.isEmpty after) (sprintf "%d subsequent events" after.Length)
+
+    /// The root reports what happened.
+    let exitOutcome plan outcome events =
+        let before = beforeReturn events
+        let injected = wasInjected events
+
+        let cancelObserved =
+            before |> Array.exists (fun event -> event.kind = "cancel-requested")
+
+        let interruptedLeaf =
+            before
+            |> Array.exists (fun event -> event.kind = "interrupted" && event.node >= 4)
+
+        let expected =
+            if injected then
+                outcome = "failed"
+            elif cancelObserved && interruptedLeaf then
+                outcome = "interrupted"
+            elif plan.cancel < 0 && plan.fail < 0 then
+                outcome = "success"
+            else
+                outcome = "interrupted" || outcome = "success"
+
+        makeCheck "Exit outcome" expected (sprintf "Injected failure: %b; outcome: %s" injected outcome)
+
+    /// Every release starts and finishes.
+    let cleanupCompletion _ _ events =
+        let before = beforeReturn events
+
+        let bad =
+            Tree.leaves
+            |> List.filter (fun id ->
+                count before "cleanup-start" id <> count before "acquired" id
+                || count before "cleanup-interrupted" id > 0
+                || count before "released" id < count before "cleanup-start" id)
+
+        makeCheck "Cleanup completion" (List.isEmpty bad) (sprintf "Incomplete cleanup: %A" bad)
+
+    /// Siblings stop once a failure settles.
+    let failurePropagation plan _ events =
+        // At each level on the path from the failing leaf to the root, siblings of the failing node may not do work
+        // after that node has settled (plus grace). Eager cancellation satisfies this trivially; Axial satisfies it
+        // by interrupting each level once the failing child's finalizers have run.
+        let late =
+            if plan.fail < 0 || not (wasInjected events) then
+                [||]
+            else
+                [ plan.fail; Tree.parentOf plan.fail ]
+                |> List.toArray
+                |> Array.collect (fun pathNode ->
+                    match events |> Array.tryFind (fun event -> event.node = pathNode && isTerminal event) with
+                    | None -> [||]
+                    | Some settled ->
+                        let siblings =
+                            Tree.kids (Tree.parentOf pathNode)
+                            |> List.filter ((<>) pathNode)
+                            |> List.collect Tree.subtree
+
+                        events
+                        |> Array.filter (fun event ->
+                            event.kind = "write"
+                            && List.contains event.node siblings
+                            && event.ms > settled.ms + propagationGraceMs))
+
+        let detail =
+            if plan.fail < 0 then
+                "No failure in this run"
+            elif Array.isEmpty late then
+                "No sibling worked after the failing node at its level settled"
+            else
+                sprintf "Sibling work after the failing node settled: %s" (describeLate late)
+
+        makeCheck "Failure propagation" (Array.isEmpty late) detail
+
+    /// Leaves stop once cancellation is requested.
+    let cancellationPropagation _ _ events =
+        // Every leaf is told directly, so no write may follow the request (plus grace).
+        let before = beforeReturn events
+
+        let late =
+            match events |> Array.tryFind (fun event -> event.kind = "cancel-requested") with
+            | Some cancelRequest when before |> Array.exists (fun event -> event.seq = cancelRequest.seq) ->
+                events
+                |> Array.filter (fun event -> event.kind = "write" && event.ms > cancelRequest.ms + propagationGraceMs)
+            | _ -> [||]
+
+        let detail =
+            if Array.isEmpty late then
+                "No write after cancellation was requested"
+            else
+                sprintf "Writes after cancellation: %s" (describeLate late)
+
+        makeCheck "Cancellation propagation" (Array.isEmpty late) detail
+
+    /// Runs every check, in viewer order.
+    let checkAll (plan: Plan) (outcome: string) (events: Event array) =
+        [|
+            resourceConservation
+            structuredLifetime
+            exactlyOnceCleanup
+            noWorkAfterReturn
+            exitOutcome
+            cleanupCompletion
+            failurePropagation
+            cancellationPropagation
+        |]
+        |> Array.map (fun check -> check plan outcome events)
 
 /// Measurements, not pass/fail: the cost of each propagation policy under failure, and whether interrupted
 /// siblings released only after the failing leaf had released.
-let measure p (events: Event array) =
-    match events |> Array.tryFind (fun e -> e.kind = "injected-failure") with
-    | None -> { writesAfterFailure = -1; failureToReturnMs = -1L; interruptedSiblings = 0; orderedRelease = false }
-    | Some f ->
-        let returned = events |> Array.find (fun e -> e.kind = "returned")
-        let failedRelease = events |> Array.tryFind (fun e -> e.node = p.fail && e.kind = "released")
-        let interrupted = events |> Array.filter (fun e -> e.kind = "interrupted" && e.node >= 4) |> Array.map _.node
+let measure plan (events: Event array) =
+    match events |> Array.tryFind (fun event -> event.kind = "injected-failure") with
+    | None -> {
+        writesAfterFailure = -1
+        failureToReturnMs = -1L
+        interruptedSiblings = 0
+        orderedRelease = false
+      }
+    | Some injectedFailure ->
+        let returned = events |> Array.find (fun event -> event.kind = "returned")
+
+        let failedRelease =
+            events
+            |> Array.tryFind (fun event -> event.node = plan.fail && event.kind = "released")
+
+        let interrupted =
+            events
+            |> Array.filter (fun event -> event.kind = "interrupted" && event.node >= 4)
+            |> Array.map _.node
+
         let ordered =
             match failedRelease with
             | None -> false
-            | Some fr ->
-                events |> Array.forall (fun e ->
-                    not (e.kind = "released" && Array.contains e.node interrupted) || e.seq > fr.seq)
-        { writesAfterFailure = events |> Array.filter (fun e -> e.kind = "write" && e.seq > f.seq) |> Array.length
-          failureToReturnMs = returned.ms - f.ms
-          interruptedSiblings = interrupted.Length
-          orderedRelease = ordered }
+            | Some failedLeafRelease ->
+                events
+                |> Array.forall (fun event ->
+                    not (event.kind = "released" && Array.contains event.node interrupted)
+                    || event.seq > failedLeafRelease.seq)
+
+        {
+            writesAfterFailure =
+                events
+                |> Array.filter (fun event -> event.kind = "write" && event.seq > injectedFailure.seq)
+                |> Array.length
+            failureToReturnMs = returned.ms - injectedFailure.ms
+            interruptedSiblings = interrupted.Length
+            orderedRelease = ordered
+        }
 
 // ---------------------------------------------------------------------------
 // Harness: identical for every implementation.
 // ---------------------------------------------------------------------------
 
-let runOne mode p =
+/// What the harness runs.
+type Implementation =
+    | AxialFlow
+    | ManualTask of ManualMode
+
+    member impl.Name =
+        match impl with
+        | AxialFlow -> "Axial"
+        | ManualTask mode -> mode.Name
+
+let runOne (impl: Implementation) plan =
     let clock = Stopwatch.StartNew()
     let events = ResizeArray<Event>()
-    let emit node kind = lock events (fun () -> events.Add { seq=events.Count; ms=clock.ElapsedMilliseconds; node=node; kind=kind })
+
+    let emit node kind =
+        lock events (fun () ->
+            events.Add {
+                seq = events.Count
+                ms = clock.ElapsedMilliseconds
+                node = node
+                kind = kind
+            })
+
     use cts = new CancellationTokenSource()
     use _registration = cts.Token.Register(fun () -> emit 0 "cancel-requested")
-    if p.cancel >= 0 then cts.CancelAfter p.cancel
+
+    if plan.cancel >= 0 then
+        cts.CancelAfter plan.cancel
+
     let outcome =
-        if mode = "Axial" then
-            match App.runWithCancellation cts.Token () (axial emit p) |> Async.RunSynchronously with
-            | Exit.Success () -> "success"
-            | Exit.Failure cause -> if Cause.isInterrupted cause && List.isEmpty (Cause.failures cause) && List.isEmpty (Cause.defects cause) then "interrupted" else "failed"
-        else (manual mode emit p cts.Token).GetAwaiter().GetResult()
+        match impl with
+        | AxialFlow ->
+            match App.runWithCancellation cts.Token () (axial emit plan) |> Async.RunSynchronously with
+            | Exit.Success() -> "success"
+            | Exit.Failure cause ->
+                let interruptedOnly =
+                    Cause.isInterrupted cause
+                    && List.isEmpty (Cause.failures cause)
+                    && List.isEmpty (Cause.defects cause)
+
+                if interruptedOnly then "interrupted" else "failed"
+        | ManualTask mode -> (manual mode emit plan cts.Token).GetAwaiter().GetResult()
+
     emit 0 "returned"
     // Bounded observation of escaped work: an observation, not a proof.
     Thread.Sleep observationMs
     let snapshot = lock events (fun () -> events.ToArray())
-    { mode=mode; plan=p; outcome=outcome; events=snapshot; checks=check p outcome snapshot; metrics=measure p snapshot }
 
-let modes = "Axial" :: manualModes
+    {
+        mode = impl.Name
+        plan = plan
+        outcome = outcome
+        events = snapshot
+        checks = Invariants.checkAll plan outcome snapshot
+        metrics = measure plan snapshot
+    }
 
-let run count seed =
-    [| for i in 0..count-1 do
-        let p = plan (seed+i)
-        for mode in modes do
-            yield runOne mode p |]
+let implementations = AxialFlow :: (manualModes |> List.map ManualTask)
 
-let violated r = r.checks |> Array.exists (fun c -> not c.passed)
-let failedChecks rs = rs |> Seq.collect (fun r -> r.checks) |> Seq.filter (fun c -> not c.passed) |> Seq.map _.name |> Seq.distinct |> List.ofSeq
+let run count seed = [|
+    for offset in 0 .. count - 1 do
+        let plan = Plan.make (seed + offset)
+
+        for impl in implementations do
+            yield runOne impl plan
+|]
+
+let violated result =
+    result.checks |> Array.exists (fun check -> not check.passed)
+
+let failedChecks results =
+    results
+    |> Seq.collect (fun result -> result.checks)
+    |> Seq.filter (fun check -> not check.passed)
+    |> Seq.map _.name
+    |> Seq.distinct
+    |> List.ofSeq
