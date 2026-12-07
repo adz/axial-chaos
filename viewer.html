@@ -1,0 +1,135 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Concurrency under chaos</title><style>
+*{box-sizing:border-box}body{background:#101722;color:#e8edf5;font:16px system-ui;margin:0;padding:24px}main{max-width:1100px;margin:auto}h1{font-size:clamp(26px,5vw,44px);margin:0}p{color:#aab8cb}button,select{background:#25344a;color:inherit;border:1px solid #52637b;border-radius:8px;padding:10px;font:inherit}button{cursor:pointer}header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:20px 0}input{flex:1;min-width:100px}#panels{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}.panel{background:#182333;border:1px solid #34445b;border-radius:12px;padding:15px}h2{font-size:18px;margin:0}svg{width:100%;display:block}small{color:#aab8cb}.metrics{display:flex;justify-content:space-between;text-align:center}.metrics b{display:block;font-size:24px}.status{margin-top:12px;font-weight:600}.legend{font-size:13px;line-height:2}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin:0 5px 0 12px}.connection-cell {
+  aspect-ratio: 1;
+  border: 1px solid var(--rule);
+  background: var(--paper);
+}
+.connection-cell[data-state="held"] { border: 2px solid var(--accent) }
+.connection-cell[data-state="released"] { background: var(--good) }
+.connection-cell[data-state="leaked"] { background: var(--bad) }
+</style><main><h1>Concurrency under chaos</h1><p>Three implementations. The same workload. Recorded execution events, replayed on a shared clock.</p><header><select id="scenario"><option>Failure</option><option>Success</option><option>Cancellation</option></select><button id="play">Play</button><button id="reset">Reset</button><input id="seek" type="range" min="0" value="0"><span id="time"></span></header><div id="panels"></div><div class="legend" id="legend"></div><p>Outer rings indicate acquired resources. A node's terminal event and its resource release may occur at different times. The root return is recorded separately.</p><hr style="border:0;border-top:1px solid #34445b;margin:40px 0"><h1>Does cleanup order matter?</h1><p>Three workers stage rows in a shared table. Worker 2 fails and rolls its rows back (150 ms). Interrupted workers checkpoint the table so a retry can resume. A checkpoint taken during the rollback records rows that are about to disappear.</p><div id="orderPanels" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px"></div><p><small>Each square is a row in a recorded checkpoint. Green: an interrupted worker's own row. Red: a row from the failed worker, captured mid-rollback.</small></p><hr style="border:0;border-top:1px solid #34445b;margin:40px 0"><h1>Where did the connections go?</h1><p>Four independent pools of 24 connections. Replay the recorded acquisitions and releases for each batch.</p><header><button id="nextBatch">Next batch</button><button id="allBatches">Run all</button><button id="resetBatch">Reset</button><span id="batchNumber"></span></header><div id="leakPanels" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px"></div><p>Outline: acquired. Green: released. Red: still held after the batch returned. Missing finally fails during processing; the other implementations fail during acquisition.</p><hr style="border:0;border-top:1px solid #34445b;margin:40px 0"><h1>Concurrency torture wall</h1><p>Recorded executions. Select an implementation and click a tree to inspect its invariant checks and event timeline.</p><header><select id="stressMode"></select><span id="stressSummary"></span></header><div id="wall" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(65px,1fr));gap:6px"></div><section class="panel" id="detail" style="margin-top:16px"></section><h2 style="margin-top:24px">Mutation detection</h2><div id="mutations"></div></main><script>
+const traces=/*TRACE_DATA*/[];
+const colors={idle:'#64748b',started:'#60a5fa',completed:'#34d399',failed:'#fb7185',interrupted:'#fbbf24'};
+const pos=[[150,30],[50,105],[150,105],[250,105],[25,185],[75,185],[125,185],[175,185],[225,185],[275,185]];
+const $=id=>document.getElementById(id);let t=0,playing=false,last=0;
+$('legend').innerHTML=Object.entries(colors).map(([k,c])=>`<span class="dot" style="background:${c}"></span>${k}`).join('')+' <span class="dot" style="border:2px solid #c4b5fd"></span>resource held';
+const selected=()=>traces.filter(x=>x.scenario===$('scenario').value);const end=()=>Math.max(1,...selected().flatMap(x=>x.events.map(e=>e.ms)));
+function render(){ $('seek').max=end();$('seek').value=t;$('time').textContent=(t/1000).toFixed(2)+' s';$('panels').innerHTML=selected().map(trace=>{const state=pos.map(()=> 'idle'),held=new Set(),active=new Set();let returned=null,raised=null,cancelled=null;for(const e of trace.events){if(e.ms>t)break;if(e.kind==='acquired')held.add(e.node);else if(e.kind==='released')held.delete(e.node);else if(e.kind==='returned')returned=e.ms;else if(e.kind==='injected-failure')raised=e.ms;else if(e.kind==='cancel-requested')cancelled=e.ms;else if(colors[e.kind]){state[e.node]=e.kind;if(e.kind==='started')active.add(e.node);else active.delete(e.node)}}const lines=pos.map(([x,y],i)=>{if(!i)return '';const [px,py]=pos[i<=3?0:Math.floor((i-2)/2)];return `<path d="M${px} ${py} L${x} ${y}" stroke="#52637b" fill="none"/>`}).join('');const nodes=pos.map(([x,y],i)=>`<circle cx="${x}" cy="${y}" r="${i===0?20:16}" fill="${colors[state[i]]}"/><text x="${x}" y="${y+4}" fill="#101722" text-anchor="middle" font-size="11" font-weight="bold">${i===0?'R':i}</text>${held.has(i)?`<circle cx="${x}" cy="${y}" r="21" stroke="#c4b5fd" stroke-width="3" fill="none"/>`:''}`).join('');return `<section class="panel"><h2>${trace.mode}</h2><svg viewBox="0 0 300 220">${lines}${nodes}</svg><div class="metrics"><div><b>${active.size}</b><small>Active nodes</small></div><div><b>${held.size}</b><small>Resources held</small></div></div><div class="status">${raised===null?'':`Failure raised at ${(raised/1000).toFixed(2)} s<br>`}${cancelled===null?'':`Cancellation requested at ${(cancelled/1000).toFixed(2)} s<br>`}${returned===null?'Root has not returned':`Root returned at ${(returned/1000).toFixed(2)} s`}</div></section>`}).join('')||'<p>No trace data. Run the F# project first.</p>'}
+function frame(now){if(!playing)return;if(last)t=Math.min(end(),t+now-last);last=now;render();if(t>=end()){playing=false;$('play').textContent='Play'}else requestAnimationFrame(frame)}
+$('play').onclick=()=>{playing=!playing;$('play').textContent=playing?'Pause':'Play';if(playing){if(t>=end())t=0;last=0;requestAnimationFrame(frame)}};$('reset').onclick=()=>{playing=false;t=0;$('play').textContent='Play';render()};$('scenario').onchange=$('reset').onclick;$('seek').oninput=()=>{t=Number($('seek').value);render()};render();
+
+const ordering=/*ORDER_DATA*/[];
+$('orderPanels').innerHTML=ordering.map(o=>`<section class="panel"><h2>${o.mode}</h2>${o.checkpoints.map(c=>`<div style="margin:14px 0"><small>Worker ${c.worker} checkpoint at ${c.ms} ms</small><div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:6px">${c.rows.map(r=>`<div title="row ${r}" style="width:18px;height:18px;border-radius:3px;background:${Math.floor(r/10)===o.failed?'#fb7185':'#34d399'}"></div>`).join('')}</div></div>`).join('')}<div class="metrics"><div><b style="color:${o.phantomRows.length?'#fb7185':'#34d399'}">${o.phantomRows.length}</b><small>Phantom rows</small></div><div><b>${o.returnedMs} ms</b><small>Root returned</small></div></div></section>`).join('')||'<p>No ordering data.</p>';
+const leakData=/*LEAK_DATA*/[];
+const poolModes = [...new Set(leakData.map(row => row.mode))];
+const maxBatch = Math.max(...leakData.map(row => row.batch));
+const poolViews = new Map();
+let batch = 0;
+let batchTimer = null;
+let running = false;
+
+function resetPools() {
+    clearTimeout(batchTimer);
+    running = false;
+    batch = 0;
+    $("leakPanels").replaceChildren();
+    for (const mode of poolModes) {
+        const panel = document.createElement("section");
+        panel.className = "panel";
+        panel.innerHTML = '<h2></h2><div style="display:grid;grid-template-columns:repeat(6,1fr);gap:5px;margin:18px 0"></div><div class="metrics"><div><b>24/24</b><small>Available</small></div><div><b>0</b><small>Leaked</small></div></div><p></p>';
+        panel.querySelector("h2").textContent = mode;
+        const grid = panel.querySelector("h2").nextElementSibling;
+        const cells = Array.from({ length: 24 }, (_, index) => {
+            const cell = document.createElement("div");
+            cell.className = "connection-cell";
+            cell.title = "Connection " + (index + 1) + ": available";
+            grid.append(cell);
+            return cell;
+        });
+        $("leakPanels").append(panel);
+        poolViews.set(mode, { panel, cells });
+    }
+    updatePoolControls();
+}
+
+function updatePoolControls() {
+    $("batchNumber").textContent = "Batch " + batch + " / " + maxBatch;
+    $("nextBatch").disabled = running || batch === maxBatch;
+    $("allBatches").disabled = running;
+}
+
+function setConnectionState(cell, state) {
+    cell.dataset.state = state;
+    const id = cell.title.split(":")[0];
+    cell.title = id + ": " + (state || "available");
+}
+
+function playBatch(runAll) {
+    running = true;
+    batch++;
+    updatePoolControls();
+    const rows = leakData.filter(row => row.batch === batch);
+    for (const { panel, cells } of poolViews.values()) {
+        panel.querySelector("p").textContent = "Running…";
+        for (const cell of cells) {
+            if (cell.dataset.state === "released") setConnectionState(cell, "");
+        }
+    }
+
+    const eventCount = Math.max(...rows.map(row => row.events.length));
+    let eventIndex = 0;
+    function step() {
+        if (eventIndex < eventCount) {
+            for (const row of rows) {
+                const event = row.events[eventIndex];
+                if (!event) continue;
+                const cell = poolViews.get(row.mode).cells[event.connection - 1];
+                setConnectionState(cell, event.kind === "released" ? "released" : "held");
+            }
+            eventIndex++;
+            batchTimer = setTimeout(step, 110);
+            return;
+        }
+
+        for (const row of rows) {
+            const { panel, cells } = poolViews.get(row.mode);
+            for (const cell of cells) {
+                if (cell.dataset.state === "held") setConnectionState(cell, "leaked");
+            }
+            const [available, leaked] = panel.querySelectorAll(".metrics b");
+            available.textContent = row.available + "/24";
+            leaked.textContent = row.leaked;
+            panel.querySelector("p").textContent = row.outcome;
+        }
+
+        if (runAll && batch < maxBatch) {
+            batchTimer = setTimeout(() => playBatch(true), 380);
+        } else {
+            running = false;
+            updatePoolControls();
+        }
+    }
+
+    batchTimer = setTimeout(step, 110);
+}
+
+$("nextBatch").onclick = () => playBatch(false);
+$("allBatches").onclick = () => {
+    if (batch === maxBatch) resetPools();
+    playBatch(true);
+};
+$("resetBatch").onclick = resetPools;
+resetPools();
+
+const stress=/*STRESS_DATA*/[];
+const modes=[...new Set(stress.map(r=>r.mode))];
+$('stressMode').innerHTML=modes.map(m=>`<option>${m}</option>`).join('');
+const bad=r=>r.checks.some(c=>!c.passed);
+function tree(r){const states=pos.map(()=> 'idle');for(const e of r.events){if(colors[e.kind])states[e.node]=e.kind}return `<svg viewBox="0 0 300 220">${pos.map(([x,y],i)=>{if(!i)return '';const [px,py]=pos[i<=3?0:Math.floor((i-2)/2)];return `<line x1="${px}" y1="${py}" x2="${x}" y2="${y}" stroke="#64748b" stroke-width="4"/>`}).join('')}${pos.map(([x,y],i)=>`<circle cx="${x}" cy="${y}" r="13" fill="${colors[states[i]]}"/>`).join('')}</svg>`}
+function inspect(r){$('detail').innerHTML=`<h2>Seed ${r.plan.seed} · ${r.mode}</h2><p>Outcome: ${r.outcome} · Failure node: ${r.plan.fail} · Cancellation: ${r.plan.cancel} ms (-1 means disabled)</p>${r.checks.map(c=>`<div style="padding:6px 0;color:${c.passed?'#34d399':'#fb7185'}">${c.passed?'PASS':'FAIL'} · ${c.name}<br><small>${c.detail}</small></div>`).join('')}<h3>Recorded event timeline</h3><div style="max-height:300px;overflow:auto;font:12px monospace">${r.events.map(e=>`<div style="padding:3px;color:${e.kind==='returned'?'#fbbf24':'inherit'}">${e.seq} · ${e.ms} ms · node ${e.node} · ${e.kind}</div>`).join('')}</div>`}
+function wall(){const runs=stress.filter(r=>r.mode===$('stressMode').value);$('stressSummary').textContent=`${runs.length} executions · ${runs.reduce((n,r)=>n+r.checks.length,0)} checks · ${runs.filter(bad).length} executions with violations`;$('wall').innerHTML='';runs.forEach(r=>{const b=document.createElement('button');b.style.padding='4px';b.style.borderColor=bad(r)?'#fb7185':'#34d399';b.innerHTML=tree(r)+`<small>${r.plan.seed}</small>`;b.onclick=()=>inspect(r);$('wall').appendChild(b)});if(runs.length)inspect(runs[0]);else $('detail').textContent='No recorded stress results. Run the F# project.'}
+$('stressMode').onchange=wall;wall();
+const planClass=p=>p.fail>=0?'failure':p.cancel>=0?'cancellation':'success';const classes=['success','failure','cancellation'];
+$('mutations').innerHTML=`<p><small>A mutant can only be caught in plans that exercise it: Swallow failure needs a failure, Interrupt cleanup needs an interruption. Each cell is executions with violations / executions.</small></p><table style="width:100%;border-collapse:collapse;font-size:14px"><tr><th style="text-align:left">Implementation</th>${classes.map(c=>`<th>${c}</th>`).join('')}<th style="text-align:left">Violated checks</th></tr>`+modes.map(m=>{const runs=stress.filter(r=>r.mode===m);const failed=[...new Set(runs.flatMap(r=>r.checks.filter(c=>!c.passed).map(c=>c.name)))];return `<tr style="border-top:1px solid #34445b"><td><b>${m}</b></td>${classes.map(c=>{const rs=runs.filter(r=>planClass(r.plan)===c),h=rs.filter(bad).length;return `<td style="text-align:center;color:${h?'#fb7185':'#34d399'}">${h}/${rs.length}</td>`}).join('')}<td><small>${failed.join(', ')||'none'}</small></td></tr>`}).join('')+'</table>';
+$('mutations').innerHTML+=`<h2 style="margin-top:24px">Cost of each policy under failure</h2><p><small>Measured, not pass/fail. Both implementations satisfy every invariant; they differ in when siblings are interrupted.</small></p><table style="width:100%;border-collapse:collapse;font-size:14px"><tr><th style="text-align:left">Implementation</th><th>Sibling writes after failure</th><th>Failure → root return</th><th>Runs where interrupted siblings released after the failing leaf</th></tr>`+['Axial','Manual'].map(m=>{const ms=stress.filter(r=>r.mode===m&&r.metrics.failureToReturnMs>=0).map(r=>r.metrics);if(!ms.length)return '';const avg=f=>(ms.reduce((n,x)=>n+f(x),0)/ms.length);return `<tr style="border-top:1px solid #34445b"><td><b>${m}</b></td><td style="text-align:center">${avg(x=>x.writesAfterFailure).toFixed(2)}</td><td style="text-align:center">${avg(x=>x.failureToReturnMs).toFixed(1)} ms</td><td style="text-align:center">${ms.filter(x=>x.interruptedSiblings>0&&x.orderedRelease).length}/${ms.filter(x=>x.interruptedSiblings>0).length}</td></tr>`}).join('')+'</table>';
+</script></html>
